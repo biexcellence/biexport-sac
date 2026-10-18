@@ -1453,11 +1453,17 @@
     // UTILS
 
     const cssUrlRegExp = /url\(["']?(.*?)["']?\)/ig;
+    const base64DataUrlRegExp = /^data:[^,]*;base64,[\w+/=\s]*$/i; // no ) or quotes
     const contentDispositionUtf8FilenameRegExp = /filename\*=UTF-8''([\w%\-\.]+)(?:; ?|$)/i;
     const contentDispositionAsciiFilenameRegExp = /^filename=(["']?)(.*?[^\\])\1(?:; ?|$)/i;
-    const startsWithHttpRegExp = /^http/i;
-    const htmlEntitiesRegExp = /[<>&]/;
-    const unicodeRegExp = /[\u00A0-\uffff]/gu;
+    const htmlTextEscapeRegExp = /[&<>\u00A0]/g;
+    const htmlTextEscapeTestRegExp = /[&<>\u00A0]/; // without the g flag, test() keeps no lastIndex state
+    const htmlTextEscapes = { "&": "&amp;", "<": "&lt;", ">": "&gt;", "\u00A0": "&nbsp;" }; // \u00A0 = non-breaking space
+    const rawTextElements = new Set(["iframe", "noembed", "noframes", "noscript", "plaintext", "script", "style", "xmp"]); // text is serialized as is
+    const unicodeRegExp = /[\u00A0-\u{10FFFF}]/gu;
+    const unicodeTestRegExp = /[\u00A0-\u{10FFFF}]/u; // without the g flag, test() keeps no lastIndex state
+    const xhtmlNamespace = "http://www.w3.org/1999/xhtml";
+    const voidElements = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"]);
 
     function createGuid() {
         return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, c => {
@@ -2599,29 +2605,14 @@
         const html = [];
         const promises = [];
 
-        const cache = Object.create(null);
-        const cssVariables = [];
-        const urlCache = url => {
-            const result = cache[url];
-            if (result) return result;
+        const resources = new HtmlResources();
 
-            const index = cssVariables.length;
-            cssVariables.push(""); // placeholder
-            const variableName = "--openbidataurl-" + index;
-            const variableValue = "var(" + variableName + ")";
-
-            return cache[url] = getUrlAsDataUrl(url).then(d => {
-                cssVariables[index] = variableName + ":url(" + d + ");"
-                return variableValue;
-            });
-        };
-
-        cloneNode(document.documentElement, html, promises, urlCache, settings || {});
+        cloneNode(document.documentElement, html, promises, resources, settings || {});
 
         await Promise.all(promises);
 
-        if (cssVariables.length > 0 && urlCache.headIndex) {
-            html[urlCache.headIndex] = ["<style>:root{\n", cssVariables.join("\n"), "\n}</style>"].join("");
+        if (resources.headIndex) {
+            html[resources.headIndex] = await resources.headStyles();
         }
 
         if (document.doctype && typeof XMLSerializer != "undefined") { // <!DOCTYPE html>
@@ -2631,22 +2622,86 @@
         return html.join("");
     }
 
-    function cloneNode(node, html, promises, urlCache, settings) {
+    // the downloads and parsed stylesheets of one getHtml call
+    class HtmlResources {
+        headIndex = 0; // index of the placeholder in html that headStyles() fills
+
+        #dataUrls = Object.create(null);
+        #cssVariables = new Map(); // a Map, as data urls are long keys
+        #cssVariableDeclarations = [];
+        #cssTexts = new WeakMap();
+        #sheetIds = new WeakMap();
+        #sheets = []; // css text promises, by sheet id
+
+        // fonts and images repeat across stylesheets and rows, download each url once
+        dataUrl(url) {
+            return this.#dataUrls[url] || (this.#dataUrls[url] = getUrlAsDataUrl(url));
+        }
+
+        // var(--openbidataurl-n), declared once in headStyles() however often the url is used;
+        // a data url is declared as it is (page css often repeats the same image in many rules)
+        cssVariable(url) {
+            let result = this.#cssVariables.get(url);
+            if (!result) {
+                const index = this.#cssVariableDeclarations.length;
+                this.#cssVariableDeclarations.push(""); // placeholder, stays empty if the url fails to load
+                const name = "--openbidataurl-" + index;
+                result = (url.startsWith("data:") ? Promise.resolve(url) : this.dataUrl(url)).then(d => {
+                    this.#cssVariableDeclarations[index] = name + ":url(" + d + ");";
+                    return "var(" + name + ")";
+                });
+                this.#cssVariables.set(url, result);
+            }
+            return result;
+        }
+
+        // UI5 web components share constructed stylesheets across all their shadow roots, parse each sheet once
+        cssText(sheet, baseUrl) {
+            let result = this.#cssTexts.get(sheet);
+            if (!result) {
+                result = readCssText(sheet, baseUrl, this);
+                this.#cssTexts.set(sheet, result);
+            }
+            return result;
+        }
+
+        // id of a stylesheet adopted by shadow roots: headStyles() writes it once,
+        // the export adopts it into every shadow root that references the id
+        sheetId(sheet, baseUrl) {
+            let id = this.#sheetIds.get(sheet);
+            if (id === undefined) {
+                id = this.#sheets.length;
+                this.#sheets.push(this.cssText(sheet, baseUrl));
+                this.#sheetIds.set(sheet, id);
+            }
+            return id;
+        }
+
+        // the <style> declaring the css variables and the shared stylesheets, once all other promises finished
+        async headStyles() {
+            // media="not all": the shared stylesheets belong to shadow roots and must not apply to the document
+            const sheets = (await Promise.all(this.#sheets)).map((css, id) => "<style data-biexport-sheet=\"" + id + "\" media=\"not all\">" + css + "</style>");
+            const declarations = this.#cssVariableDeclarations.filter(d => d); // complete only now, the sheets might use urls
+            return (declarations.length > 0 ? "<style>:root{\n" + declarations.join("\n") + "\n}</style>" : "") + sheets.join("");
+        }
+    }
+
+    function cloneNode(node, html, promises, resources, settings) {
         const nodeType = node.nodeType;
-        if (nodeType == 8) return; // COMMENT
-        if (nodeType == 3) { // TEXT
+        if (nodeType == 3 || nodeType == 4) { // TEXT, CDATA_SECTION
             let value = node.nodeValue;
-            if (htmlEntitiesRegExp.test(value)) {
-                const el = document.createElement(node.parentNode.tagName);
-                el.appendChild(document.createTextNode(value));
-                value = el.innerHTML;
+            const parent = node.parentNode;
+            if (!parent || parent.namespaceURI != xhtmlNamespace || !rawTextElements.has(parent.localName)) { // the parent might be a ShadowRoot
+                value = escapeText(value);
             }
             html.push(value);
             return;
         }
+        if (nodeType != 1) return; // COMMENT, PROCESSING_INSTRUCTION, ...
 
         let tagName = node.tagName;
         if (tagName == "SCRIPT" || tagName == "UI5-SHARED-RESOURCES") return; // ignore
+        if (tagName == "SOURCE" && node.parentNode && node.parentNode.tagName == "PICTURE") return; // the <img> carries the chosen source
 
         let name = node.localName;
         let content = null;
@@ -2658,10 +2713,17 @@
 
         switch (tagName) {
             case "INPUT":
-                attributes["value"] = node.value;
+                if (node.type == "password") {
+                    delete attributes["value"]; // never export passwords
+                } else {
+                    attributes["value"] = node.value;
+                }
                 delete attributes["checked"];
                 if (node.checked) {
                     attributes["checked"] = "checked";
+                }
+                if (node.indeterminate) {
+                    attributes["data-biexport-indeterminate"] = ""; // a property only, the export restores it
                 }
                 break;
             case "OPTION":
@@ -2671,50 +2733,73 @@
                 }
                 break;
             case "TEXTAREA":
-                content = node.value;
-                if (htmlEntitiesRegExp.test(content)) {
-                    const el = document.createElement(node.parentNode.tagName);
-                    el.appendChild(document.createTextNode(content));
-                    content = el.innerHTML;
-                }
+                content = escapeText(node.value);
                 break;
             case "CANVAS":
-                tagName = "IMG";
-                name = "img";
-                attributes["src"] = node.toDataURL("image/png");
+                try {
+                    const src = node.toDataURL("image/png"); // throws for a canvas tainted by a cross-origin image
+                    tagName = "IMG";
+                    name = "img";
+                    attributes["src"] = src;
+                } catch (e) {
+                    // keep the <canvas>
+                }
                 break;
-            case "IMG":
-                if (node.src && !node.src.includes("data:")) {
-                    attributes["src"] = getUrlAsDataUrl(node.src).then(d => d, () => node.src);
+            case "IMG": {
+                const src = node.currentSrc || node.src;
+                if (src) {
+                    // the browser rendering the export might choose a different (relative) candidate
+                    delete attributes["srcset"];
+                    delete attributes["sizes"];
+                    attributes["src"] = src.startsWith("data:") ? src : resources.dataUrl(src).then(d => d, () => src);
+                }
+                break;
+            }
+            case "image": // SVG
+                for (const attributeName of ["href", "xlink:href"]) {
+                    const href = attributes[attributeName];
+                    if (href && !href.startsWith("data:")) {
+                        const src = toAbsoluteUrl(node.baseURI, href);
+                        attributes[attributeName] = resources.dataUrl(src).then(d => d, () => src);
+                    }
                 }
                 break;
             case "LINK":
                 if (node.rel == "preload") {
-                    return ""; // ignore
+                    return; // ignore
                 }
             // fallthrough
             case "STYLE":
                 const sheet = node.sheet;
                 if (sheet) {
+                    if (sheet.disabled) {
+                        return; // disabled or alternate stylesheet
+                    }
+
                     // always download relative stylesheets
                     const relative = sheet.href && attributes["href"] && sheet.href != attributes["href"];
                     // always parse local stylesheets as they might be dynamic
                     const dynamic = !sheet.href && sheet.cssRules && sheet.cssRules.length > 0;
 
                     if (dynamic || relative || settings.parse_css) {
-                        content = getCssText(sheet, node.baseURI, urlCache);
+                        content = resources.cssText(sheet, node.baseURI);
 
-                        if (content && name != "style") {
+                        if (name != "style") {
+                            const media = attributes["media"];
                             name = "style";
-                            attributes = {};
+                            attributes = Object.create(null);
+                            if (media) {
+                                attributes["media"] = media;
+                            }
                         }
                     }
                 }
                 break;
         }
 
-        if (settings.parse_css && attributes["style"]) {
-            attributes["style"] = parseCssStyle(node.style, node.baseURI, urlCache);
+        // without parse_css still for data urls: SAC repeats the same images in the style of many elements
+        if (attributes["style"] && (settings.parse_css || attributes["style"].includes("data:"))) {
+            attributes["style"] = parseCssStyle(node.style, node.baseURI, resources);
         }
 
         html.push("<");
@@ -2728,21 +2813,21 @@
             if (value.then) {
                 const index = html.length;
                 html.push(""); // placeholder
-                promises.push(value.then(v => html[index] = v.replaceAll('"', "&quot;")));
+                promises.push(value.then(v => html[index] = escapeAttribute(v)));
             } else {
-                html.push(value.replaceAll('"', "&quot;"));
+                html.push(escapeAttribute(value));
             }
             html.push("\"");
         }
 
-        // mark shdowRoot with custom data- attribute
-        if (!node.firstChild && node.shadowRoot) { // shadowRoot
+        // mark shadowRoot with custom data- attribute, the export rebuilds the shadow root from it
+        const shadowRoot = content === null ? node.shadowRoot : null;
+        if (shadowRoot) {
             html.push(" data-biexport-shadow-root");
         }
 
         html.push(">");
-        let isEmpty = true;
-        if (content) {
+        if (content !== null) {
             if (content.then) {
                 const index = html.length;
                 html.push(""); // placeholder
@@ -2750,31 +2835,34 @@
             } else {
                 html.push(content);
             }
-            isEmpty = false;
         } else {
             if (tagName == "HEAD") {
-                urlCache.headIndex = html.length;
+                resources.headIndex = html.length;
                 html.push(""); // placeholder for cssVariables
             }
 
-            let child = node.firstChild;
-            if ((!child || tagName == "COM-BIEXCELLENCE-OPENBI-SAP-SAC-EXPORT") && node.shadowRoot) { // prefer shadowRoot for biExport because it includes the settings. also use shadowRoot if there is no child
-
-                for (let i = 0; i < node.shadowRoot.adoptedStyleSheets.length; i++) {
-                    const sheet = node.shadowRoot.adoptedStyleSheets[i];
-                    html.push("<style>");
-                    const index = html.length;
-                    html.push(""); // placeholder
-                    promises.push(getCssText(sheet, node.baseURI, urlCache).then(c => html[index] = c));
-                    html.push("</style>");
+            if (shadowRoot) {
+                // UI5 web components adopt the same stylesheets in every instance, write each once (headStyles) and reference it
+                for (let i = 0; i < shadowRoot.adoptedStyleSheets.length; i++) {
+                    html.push("<biexport-adopted-sheet sheet=\"" + resources.sheetId(shadowRoot.adoptedStyleSheets[i], node.baseURI) + "\"></biexport-adopted-sheet>");
                 }
 
-                child = node.shadowRoot.firstChild;
+                for (let child = shadowRoot.firstChild; child; child = child.nextSibling) {
+                    cloneNode(child, html, promises, resources, settings);
+                }
+
+                // light children are slotted into the shadow root, the export moves them back out of this wrapper
+                if (node.firstChild) {
+                    html.push("<biexport-light-dom>");
+                }
             }
-            while (child) {
-                html.push(cloneNode(child, html, promises, urlCache, settings));
-                child = child.nextSibling;
-                isEmpty = false;
+
+            for (let child = node.firstChild; child; child = child.nextSibling) {
+                cloneNode(child, html, promises, resources, settings);
+            }
+
+            if (shadowRoot && node.firstChild) {
+                html.push("</biexport-light-dom>");
             }
 
             if (tagName == "HEAD") {
@@ -2783,32 +2871,43 @@
                     html.push("<style>");
                     const index = html.length;
                     html.push(""); // placeholder
-                    promises.push(getCssText(sheet, node.baseURI, urlCache).then(c => html[index] = c));
+                    promises.push(resources.cssText(sheet, node.baseURI).then(c => html[index] = c));
                     html.push("</style>");
                 }
             }
         }
-        if (isEmpty && node.outerHTML.slice(- (tagName.length + 3)).toUpperCase() != "</" + tagName.toUpperCase() + ">") {
-            // no end tag
-        } else {
+
+        if (node.namespaceURI != xhtmlNamespace || !voidElements.has(name)) { // void elements have no end tag
             html.push("</");
             html.push(name);
             html.push(">");
         }
     }
 
-    function getCssText(sheet, baseUrl, urlCache) {
+    function escapeText(value) {
+        // most text has nothing to escape, test() is about 2.5x faster than a replace() that finds nothing
+        return htmlTextEscapeTestRegExp.test(value) ? value.replace(htmlTextEscapeRegExp, c => htmlTextEscapes[c]) : value;
+    }
+
+    function escapeAttribute(value) {
+        return value.replaceAll("&", "&amp;").replaceAll('"', "&quot;");
+    }
+
+    function readCssText(sheet, baseUrl, resources) {
         try {
-            return parseCssRules(sheet.cssRules, sheet.href || baseUrl, urlCache); // sheet.cssRules might throw
+            return parseCssRules(sheet.cssRules, sheet.href || baseUrl, resources); // sheet.cssRules might throw
         } catch (e) {
             if (sheet.href) { // download external stylesheets
-                return fetch(sheet.href).then(r => r.text()).then(t => {
+                return fetch(sheet.href).then(r => {
+                    if (!r.ok) throw new Error(r.status + " " + sheet.href);
+                    return r.text();
+                }).then(t => {
                     const style = document.createElement("style");
                     style.appendChild(document.createTextNode(t));
                     const doc = document.implementation.createHTMLDocument("");
                     doc.head.appendChild(document.createElement("base")).href = sheet.href;
                     doc.body.appendChild(style);
-                    return getCssText(style.sheet, sheet.href, urlCache);
+                    return resources.cssText(style.sheet, sheet.href);
                 }, reason => {
                     return "";
                 });
@@ -2816,31 +2915,32 @@
         }
         return Promise.resolve("");
     }
-    function parseCssRules(rules, baseUrl, urlCache) {
+    function parseCssRules(rules, baseUrl, resources) {
         const promises = [];
         const css = [];
 
         for (let i = 0; i < rules.length; i++) {
             const rule = rules[i];
 
-            if (rule.type == CSSRule.MEDIA_RULE) { // media query
-                css.push("@media ");
-                css.push(rule.conditionText);
-                css.push("{");
+            if (rule.type != CSSRule.STYLE_RULE && !rule.style && typeof CSSGroupingRule != "undefined" && rule instanceof CSSGroupingRule) { // @media, @supports, @layer, @container, @scope, ...
+                const cssText = rule.cssText;
+                css.push(cssText.substring(0, cssText.indexOf("{") + 1)); // prelude
                 if (rule.cssRules && rule.cssRules.length) {
                     const index = css.length;
                     css.push(""); // placeholder
-                    promises.push(parseCssRules(rule.cssRules, baseUrl, urlCache).then(c => css[index] = c));
+                    promises.push(parseCssRules(rule.cssRules, baseUrl, resources).then(c => css[index] = c));
                 }
                 css.push("}");
             } else if (rule.type == CSSRule.IMPORT_RULE) { // @import
                 const index = css.length;
                 css.push(""); // placeholder
-                promises.push(getCssText(rule.styleSheet || Object.defineProperty({ href: rule.href && toAbsoluteUrl(baseUrl, rule.href) }, "cssRules", { get: () => { throw new Error() } }), baseUrl, urlCache).then(c => css[index] = c));
+                // without a styleSheet (e.g. cross-origin), a stand-in whose cssRules throw makes readCssText download the href
+                const sheet = rule.styleSheet || Object.defineProperty({ href: rule.href && toAbsoluteUrl(baseUrl, rule.href) }, "cssRules", { get: () => { throw new Error() } });
+                promises.push(resources.cssText(sheet, baseUrl).then(c => css[index] = c));
             } else if (rule.type == CSSRule.STYLE_RULE) {
                 css.push(rule.selectorText);
                 css.push(" {");
-                const value = parseCssStyle(rule.style, baseUrl, urlCache);
+                const value = parseCssStyle(rule.style, baseUrl, resources);
                 if (value.then) {
                     const index = css.length;
                     promises.push(value.then(s => css[index] = s));
@@ -2849,12 +2949,12 @@
                 if (rule.cssRules && rule.cssRules.length) { // nested selectors
                     const index = css.length;
                     css.push(""); // placeholder
-                    promises.push(parseCssRules(rule.cssRules, baseUrl, urlCache).then(c => css[index] = c));
+                    promises.push(parseCssRules(rule.cssRules, baseUrl, resources).then(c => css[index] = c));
                 }
                 css.push("}");
             } else if (rule.type == CSSRule.FONT_FACE_RULE) {
                 css.push("@font-face {");
-                const value = parseCssStyle(rule.style, baseUrl, urlCache);
+                const value = parseCssStyle(rule.style, baseUrl, resources);
                 if (value.then) {
                     const index = css.length;
                     promises.push(value.then(s => css[index] = s));
@@ -2868,7 +2968,14 @@
 
         return Promise.all(promises).then(() => css.join(""));
     }
-    function parseCssStyle(style, baseUrl, urlCache) {
+    function parseCssStyle(style, baseUrl, resources) {
+        // most declaration blocks need neither url rewriting nor unicode escaping, and cssText keeps their
+        // shorthands: border stays one declaration instead of its ~20 longhands
+        const cssText = style.cssText;
+        if (!cssText.includes("url(") && !unicodeTestRegExp.test(cssText)) {
+            return cssText;
+        }
+
         let promises;
         const css = [];
 
@@ -2878,30 +2985,42 @@
             const priority = style.getPropertyPriority(name);
             css.push(name);
             css.push(":");
-            if ((name == "src" || name.startsWith("background")) && value.includes("url") && !value.includes("data:")) {
-                let lastValueIndex = 0;
+            let lastValueIndex = 0;
+            if (value.includes("url(")) { // background, src, mask, cursor, content, custom properties, ...
                 for (const match of value.matchAll(cssUrlRegExp)) { // fonts can have more than one url
                     const result = match[0];
                     const url = match[1];
+                    if (!url || url.startsWith("#")) { // a reference into the document (e.g. url(#gradient))
+                        continue;
+                    }
+                    const isDataUrl = url.startsWith("data:");
+                    // a data url stays inline in src (fonts can't use css variables), and unless it is base64,
+                    // as cssUrlRegExp ends a url at the first ")" which other data urls (e.g. svg) may contain
+                    if (isDataUrl && (name == "src" || !base64DataUrlRegExp.test(url))) {
+                        continue;
+                    }
 
                     if (lastValueIndex != match.index) {
-                        css.push(value.substring(lastValueIndex, match.index)); // prefix
+                        css.push(escapeCssUnicode(value.substring(lastValueIndex, match.index))); // prefix
                     }
                     lastValueIndex = match.index + result.length;
 
                     const index = css.length;
                     css.push(result); // placeholder
+                    if (isDataUrl) {
+                        (promises || (promises = [])).push(resources.cssVariable(url).then(v => css[index] = v));
+                        continue;
+                    }
+                    const absoluteUrl = toAbsoluteUrl(baseUrl, url);
                     if (name == "src") { // src (e.g. in @font-face) can't use css variables...
-                        (promises || (promises = [])).push(getUrlAsDataUrl(toAbsoluteUrl(baseUrl, url)).then(d => css[index] = "url(" + d + ")", () => css[index] = value));
+                        (promises || (promises = [])).push(resources.dataUrl(absoluteUrl).then(d => css[index] = "url(" + d + ")", () => css[index] = "url(\"" + absoluteUrl + "\")"));
                     } else {
-                        (promises || (promises = [])).push(urlCache(toAbsoluteUrl(baseUrl, url)).then(v => css[index] = v, () => css[index] = value));
+                        (promises || (promises = [])).push(resources.cssVariable(absoluteUrl).then(v => css[index] = v, () => css[index] = "url(\"" + absoluteUrl + "\")"));
                     }
                 }
-                if (lastValueIndex != value.length) {
-                    css.push(value.substring(lastValueIndex, value.length)); // suffix
-                }
-            } else {
-                css.push(value.replaceAll(unicodeRegExp, c => "\\" + c.charCodeAt(0).toString(16)));
+            }
+            if (lastValueIndex != value.length) {
+                css.push(escapeCssUnicode(value.substring(lastValueIndex, value.length))); // suffix
             }
             if (priority == "important") {
                 css.push("!important");
@@ -2915,25 +3034,22 @@
         return css.join("");
     }
 
+    function escapeCssUnicode(value) {
+        // the space terminates the escape, otherwise a following hex digit or space would become part of it
+        return value.replaceAll(unicodeRegExp, c => "\\" + c.codePointAt(0).toString(16) + " ");
+    }
+
     function toAbsoluteUrl(baseUrl, url) {
-        if (startsWithHttpRegExp.test(url) || url.startsWith("//")) { // already absolute
+        try {
+            return new URL(url, baseUrl).href;
+        } catch (e) {
             return url;
         }
-
-        const index = baseUrl.lastIndexOf("/");
-        if (index > 8) {
-            baseUrl = baseUrl.substring(0, index);
-        }
-        baseUrl += "/";
-
-        if (url.startsWith("/")) {
-            return baseUrl.substring(0, baseUrl.indexOf("/", 8)) + url;
-        }
-        return baseUrl + url;
     }
 
     async function getUrlAsDataUrl(url) {
         const response = await fetch(url);
+        if (!response.ok) throw new Error(response.status + " " + url);
         const blob = await response.blob();
         return await new Promise((resolve, reject) => {
             const fileReader = new FileReader();
