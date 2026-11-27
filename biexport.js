@@ -930,6 +930,33 @@
             this._setValue("mailTo", value);
         }
 
+        getMailRecipients() {
+            const mailTo = this.mailTo || "";
+            if (mailTo.trim().startsWith("[")) {
+                try {
+                    return JSON.parse(mailTo)
+                        .filter(r => r && typeof r.address === "string")
+                        .map(r => ({ address: r.address, cc: r.mailcc || "", bcc: r.mailbcc || "" }));
+                } catch (e) {
+                    // not JSON: the server takes it as plain addresses as well
+                }
+            }
+            return mailTo ? [{ address: mailTo, cc: "", bcc: "" }] : [];
+        }
+        setMailRecipients(recipients) {
+            // the server reads this JSON form of the Mail To (see extractJSONRecipients); recipients without
+            // a user, context or sender of their own end up in one mail
+            const value = (recipients || [])
+                .filter(r => r && (r.address || r.cc || r.bcc))
+                .map(r => {
+                    const recipient = { address: r.address || "" };
+                    if (r.cc) recipient.mailcc = r.cc;
+                    if (r.bcc) recipient.mailbcc = r.bcc;
+                    return recipient;
+                });
+            this._setValue("mailTo", value.length ? JSON.stringify(value) : "");
+        }
+
         get mailTo() {
             return this._export_settings.mail_to;
         }
@@ -1790,7 +1817,7 @@
                     const reactTable = getTable2ReactTable({ getWidgetId: () => widget.id });
                     if (reactTable) { // table2
                         try {
-                            await extractTable2ReactTableData(reactTable, component, settings && settings.tablesCellLimit);
+                            await extractTable2ReactTableData(reactTable, widget.id, component, settings && settings.tablesCellLimit);
                         } catch (e) { console.error("[biExport] LWV: failed to extract table data. " + e); }
                     } else { // chart (viz2)
                         try {
@@ -1993,7 +2020,7 @@
 
         if (!region) { // no data region (e.g. table with custom cells only) => there is no grid model, take the data from the react table
             if (reactTable) {
-                await extractTable2ReactTableData(reactTable, component, tablesCellLimit);
+                await extractTable2ReactTableData(reactTable, widgetControl.getWidgetId(), component, tablesCellLimit);
             }
             return;
         }
@@ -2002,17 +2029,23 @@
 
         const grid = region.getGrid();
 
+        let rendered = false;
         if (reactTable) {
             const dimensions = grid.calculateGridContentDimensions(true);
             const includeStyles = tablesCellLimit ? dimensions.row * dimensions.col < tablesCellLimit : true;
             if (includeStyles) {
                 try {
                     await renderTable2Completely(reactTable, true);
+                    rendered = true;
                 } catch (e) { console.error("Failed to render table2 completely. " + e); }
             }
         }
 
         extractTableDataGrid(grid, region, component, tablesCellLimit);
+
+        if (rendered) {
+            await waitForTable2Rows(widgetControl.getWidgetId(), component.data && component.data.length);
+        }
     }
     /**
      * table2 (UQM): the ReactTable instance (same class as for the optimized table) is owned by a react component and only registered
@@ -2054,9 +2087,26 @@
         reactTable.prepareDataAndRenderTable();
     }
     /**
+     * table2 (UQM): prepareDataAndRenderTable only schedules the react render. Wait until the last extracted row is in the DOM,
+     * otherwise the html only contains the visible window and the server has to create the remaining rows without their styles.
+     */
+    async function waitForTable2Rows(widgetId, rowCount, timeout = 5000) {
+        if (!(rowCount > 0)) return;
+
+        const selector = "[data-sap-widget-id='" + widgetId + "'] [data-tablerow='" + (rowCount - 1) + "']";
+        const end = Date.now() + timeout;
+        while (!document.querySelector(selector)) {
+            if (Date.now() > end) {
+                console.warn("[biExport] table2 " + widgetId + " was not rendered completely within " + timeout + " ms.");
+                return;
+            }
+            await new Promise(resolve => setTimeout(resolve, 50));
+        }
+    }
+    /**
      * table2 without a grid model (no data region): render completely and take the data from the react table (cachedData).
      */
-    async function extractTable2ReactTableData(reactTable, component, tablesCellLimit) {
+    async function extractTable2ReactTableData(reactTable, widgetId, component, tablesCellLimit) {
         const cachedData = reactTable.cachedData;
         const rowCount = cachedData.totalNumberOfRows || cachedData.rows.length;
         const columnCount = cachedData.totalNumberOfColumns || cachedData.columnSettings.length;
@@ -2069,6 +2119,10 @@
             rows.pop(); // remove empty rows at the end
         }
         component.data = rows;
+
+        if (includeStyles) {
+            await waitForTable2Rows(widgetId, rows.length);
+        }
     }
 
     // react table CellType => biExportSACResultSet.CellType

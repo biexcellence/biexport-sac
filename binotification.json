@@ -152,7 +152,7 @@
       "parameters": []
     },
     "sendNotification": {
-      "description": "Sends a notification.",
+      "description": "Sends a notification. The BCC recipients are not visible to the other recipients.",
       "parameters": [
         {
           "name": "to",
@@ -163,6 +163,11 @@
           "name": "cc",
           "type": "string[]",
           "description": "Optional: Recipients that shall receive a copy of the notification."
+        },
+        {
+          "name": "bcc",
+          "type": "string[]",
+          "description": "Optional: Recipients that shall receive a blind copy of the notification."
         },
         {
           "name": "subject",

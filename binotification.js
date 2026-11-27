@@ -178,23 +178,27 @@
             return this._serviceMessage;
         }
 
-        sendNotification(to, cc, subject) {
+        sendNotification(to, cc, bcc, subject) {
             let settings = JSON.parse(JSON.stringify(this._notification_settings));
 
             setTimeout(() => {
-                this._sendNotification(settings, to, cc, subject);
+                this._sendNotification(settings, to, cc, bcc, subject);
             }, 200);
         }
 
-        _sendNotification(settings, to, cc, subject) {
+        _sendNotification(settings, to, cc, bcc, subject) {
             if (this._designMode) {
                 return false;
             }
 
-            settings.mail_to = JSON.stringify([{
+            let recipient = {
                 address: to.join(";"),
-                mailcc: cc.join(";")
-            }]);
+                mailcc: (cc || []).join(";")
+            };
+            if (bcc && bcc.length > 0) {
+                recipient.mailbcc = bcc.join(";");
+            }
+            settings.mail_to = JSON.stringify([recipient]);
 
             settings.mail_subject = subject;
 

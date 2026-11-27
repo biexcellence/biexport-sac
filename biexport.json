@@ -44,6 +44,27 @@
         }
       ]
     },
+    "biExportMailRecipient": {
+      "description": "Recipients of the mail (Publish Mode must be set to MAIL)",
+      "properties": [
+        {
+          "name": "address",
+          "type": "string",
+          "description": "To: addresses separated by semicolon (may be empty if CC or BCC is set)",
+          "mandatory": true
+        },
+        {
+          "name": "cc",
+          "type": "string",
+          "description": "CC: addresses separated by semicolon"
+        },
+        {
+          "name": "bcc",
+          "type": "string",
+          "description": "BCC: addresses separated by semicolon"
+        }
+      ]
+    },
     "biExportSchedule": {
       "description": "A schedule",
       "properties": [
@@ -618,16 +639,31 @@
     },
     "getMailTo": {
       "returnType": "string",
-      "description": "Get the Mail To",
+      "description": "Deprecated: use getMailRecipients. Get the Mail To",
       "parameters": []
     },
     "setMailTo": {
-      "description": "Set the Mail To",
+      "description": "Deprecated: use setMailRecipients. Set the Mail To",
       "parameters": [
         {
           "name": "value",
           "type": "string",
-          "description": "The new Mail To"
+          "description": "The new Mail To: addresses separated by semicolon, or a JSON array like [{\"address\":\"to@example.com\",\"mailcc\":\"cc@example.com\",\"mailbcc\":\"bcc@example.com\"}] for CC and BCC"
+        }
+      ]
+    },
+    "getMailRecipients": {
+      "returnType": "biExportMailRecipient[]",
+      "description": "Get the recipients of the mail (To, CC and BCC)",
+      "parameters": []
+    },
+    "setMailRecipients": {
+      "description": "Set the recipients of the mail (To, CC and BCC); replaces the Mail To",
+      "parameters": [
+        {
+          "name": "recipients",
+          "type": "biExportMailRecipient[]",
+          "description": "The recipients, e.g. [{address: \"to@example.com\", cc: \"cc@example.com\", bcc: \"bcc@example.com\"}]. All of them get the same mail."
         }
       ]
     },
